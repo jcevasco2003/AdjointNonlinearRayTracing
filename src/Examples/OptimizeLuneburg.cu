@@ -19,6 +19,7 @@
 
 #include <matplot/matplot.h>
 
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -269,16 +270,25 @@ glm::dvec3 randomUnitVector(std::mt19937_64& rng)
     return glm::normalize(v);
 }
 
+constexpr int TRAINING_RAY_RESOLUTION = 64;
+constexpr int RAY_BUNDLE_COUNT = 6;
+
 std::vector<TrainingRay> generateTrainingRays(
     double radius,
-    int raysPerDirection,
+    int spp,
     double startEpsilon,
     std::uint64_t seed
 )
 {
-    constexpr double GOLDEN_ANGLE = 2.399963229728653;
     constexpr double maxRadial = 0.98;
-    constexpr double edgeBias = 0.65; // > 0.5 da algo más de peso al borde que al centro
+    constexpr double PI = 3.14159265358979323846;
+
+    if (spp <= 0)
+        return {};
+
+    // --------------------------------------------------------
+    // 1. Direcciones principales
+    // --------------------------------------------------------
 
     const glm::dvec3 principalDirections[6] = {
         glm::dvec3( 1.0,  0.0,  0.0),
@@ -291,11 +301,16 @@ std::vector<TrainingRay> generateTrainingRays(
 
     std::mt19937_64 rng(seed);
 
+    std::uniform_real_distribution<double> uniform01(0.0, 1.0);
+
+    // --------------------------------------------------------
+    // 2. Rotación aleatoria global
+    // --------------------------------------------------------
+
     const glm::dvec3 randomAxis = randomUnitVector(rng);
 
     std::uniform_real_distribution<double> angleDistribution(
-        0.0,
-        2.0 * glm::pi<double>()
+        0.0, 2.0 * PI
     );
 
     const double rotationAngle = angleDistribution(rng);
@@ -305,11 +320,69 @@ std::vector<TrainingRay> generateTrainingRays(
         randomAxis
     );
 
+    // --------------------------------------------------------
+    // 3. Grilla cartesiana con jitter
+    // --------------------------------------------------------
+
+    // Resolución equivalente a nbins del código Python.
+    // Se puede modificar independientemente de spp.
+    constexpr int resolution = TRAINING_RAY_RESOLUTION;
+
+    const double cellSize =
+        2.0 * maxRadial / resolution;
+
+    std::vector<glm::dvec2> diskPoints;
+
+    // Cantidad máxima de muestras:
+    // resolution * resolution * spp.
+    const std::size_t maxCandidates =
+        static_cast<std::size_t>(resolution) *
+        resolution *
+        spp;
+
+    diskPoints.reserve(
+        static_cast<std::size_t>(
+            maxCandidates * 0.80
+        )
+    );
+
+    // --------------------------------------------------------
+    // 4. Generación de muestras estratificadas
+    // --------------------------------------------------------
+
+    for (int i = 0; i < resolution; ++i)
+    {
+        for (int j = 0; j < resolution; ++j)
+        {
+            for (int s = 0; s < spp; ++s)
+            {
+                const double x =
+                    -maxRadial +
+                    (i + uniform01(rng)) * cellSize;
+
+                const double y =
+                    -maxRadial +
+                    (j + uniform01(rng)) * cellSize;
+
+                // Recorte circular.
+                if (x * x + y * y > maxRadial * maxRadial)
+                    continue;
+
+                diskPoints.emplace_back(x, y);
+            }
+        }
+    }
+
+    // --------------------------------------------------------
+    // 5. Construcción de rayos
+    // --------------------------------------------------------
+
     std::vector<TrainingRay> rays;
-    rays.reserve(static_cast<std::size_t>(6 * raysPerDirection));
 
-    for (const glm::dvec3& principal : principalDirections) {
+    rays.reserve(diskPoints.size() * 6);
 
+    for (const glm::dvec3& principal : principalDirections)
+    {
         const glm::dvec3 incoming =
             glm::normalize(rotation * principal);
 
@@ -324,42 +397,29 @@ std::vector<TrainingRay> generateTrainingRays(
         const glm::dvec3 bitangent =
             glm::normalize(glm::cross(incoming, tangent));
 
-        for (int i = 0; i < raysPerDirection; ++i) {
-
-            double radial = 0.0;
-            double angle = 0.0;
-
-            if (i > 0) {
-                const int outerCount = std::max(1, raysPerDirection - 1);
-                const double s =
-                    (static_cast<double>(i) - 0.5) /
-                    static_cast<double>(outerCount);
-
-                // Smoothstep concentra cerca de s=0 y s=1; la potencia en s
-                // permite inclinar el balance entre centro y borde.
-                const double biasedS = std::pow(s, 1.0 + (1.0 - edgeBias));
-                const double smooth = biasedS * biasedS * (3.0 - 2.0 * biasedS);
-
-                radial = maxRadial * smooth;
-                angle = GOLDEN_ANGLE * static_cast<double>(i);
-            }
-
-            const double u = radial * std::cos(angle);
-            const double v = radial * std::sin(angle);
-
+        for (const glm::dvec2& p : diskPoints)
+        {
             const glm::dvec3 offset =
-                radius * (u * tangent + v * bitangent);
+                radius * (
+                    p.x * tangent +
+                    p.y * bitangent
+                );
 
-            double tEnter = -std::numeric_limits<double>::infinity();
-            double tExit  =  std::numeric_limits<double>::infinity();
+            double tEnter =
+                -std::numeric_limits<double>::infinity();
 
-            for (int axis = 0; axis < 3; ++axis) {
+            double tExit =
+                std::numeric_limits<double>::infinity();
 
+            for (int axis = 0; axis < 3; ++axis)
+            {
                 const double o = offset[axis];
                 const double d = incoming[axis];
 
-                if (std::abs(d) < 1e-12) {
-                    if (o < -1.0 || o > 1.0) {
+                if (std::abs(d) < 1e-12)
+                {
+                    if (o < -1.0 || o > 1.0)
+                    {
                         throw std::runtime_error(
                             "Ray does not intersect the medium cube"
                         );
@@ -375,25 +435,23 @@ std::vector<TrainingRay> generateTrainingRays(
                     std::swap(t0, t1);
 
                 tEnter = std::max(tEnter, t0);
-                tExit  = std::min(tExit, t1);
+                tExit = std::min(tExit, t1);
             }
 
-            if (tEnter > tExit || tExit < 0.0) {
+            if (tEnter > tExit || tExit < 0.0)
+            {
                 throw std::runtime_error(
                     "Invalid ray-cube intersection"
                 );
             }
 
-            const glm::dvec3 direction = incoming;
-
             const glm::dvec3 position =
-                offset +
-                (tEnter + startEpsilon) * direction;
+                offset + (tEnter + startEpsilon) * incoming;
 
             TrainingRay trainingRay;
 
             trainingRay.ray.position = toDouble3(position);
-            trainingRay.ray.direction = toDouble3(direction);
+            trainingRay.ray.direction = toDouble3(incoming);
             trainingRay.incomingDirection = toDouble3(incoming);
 
             rays.push_back(trainingRay);
@@ -402,6 +460,19 @@ std::vector<TrainingRay> generateTrainingRays(
 
     return rays;
 }
+
+std::size_t calculateRayCapacity(int spp)
+{
+    if (spp <= 0)
+        throw std::invalid_argument("spp must be positive");
+
+    return static_cast<std::size_t>(RAY_BUNDLE_COUNT) *
+           TRAINING_RAY_RESOLUTION *
+           TRAINING_RAY_RESOLUTION *
+           spp;
+}
+
+
 
 // ============================================================
 // Save loss history
@@ -464,11 +535,10 @@ int main()
 
         constexpr double radius = 1.0;
 
-        int raysPerDirection = 32;
-        constexpr int rayBundleCount = 6;
+        int samplesPerPixel = 2;
 
         constexpr int maxIterations = 2000;
-        constexpr int saveEvery = 10;
+        constexpr int saveEvery = 100;
         constexpr int refineEvery = 400;
 
         constexpr double learningRate = 1e-3;
@@ -499,8 +569,10 @@ int main()
         const double3 lensCenter =
             make_double3(0.0, 0.0, 0.0);
 
-        std::size_t rayCount =
-            static_cast<std::size_t>(raysPerDirection) * rayBundleCount;
+        const std::size_t rayCapacity =
+            calculateRayCapacity(samplesPerPixel);
+
+        std::size_t rayCount = 0;
 
         // ----------------------------------------------------
         // CUDA device
@@ -594,20 +666,20 @@ int main()
         // Host & device buffers
         // ----------------------------------------------------
 
-        std::vector<Ray> hostRays(rayCount);
-        std::vector<double3> hostInitialDirections(rayCount);
+        std::vector<Ray> hostRays(rayCapacity);
+        std::vector<double3> hostInitialDirections(rayCapacity);
 
-        DeviceBuffer<Ray> d_rays(rayCount);
-        DeviceBuffer<double3> d_initialDirections(rayCount);
-        DeviceBuffer<DeviceTraceResult> d_traceResults(rayCount);
+        DeviceBuffer<Ray> d_rays(rayCapacity);
+        DeviceBuffer<double3> d_initialDirections(rayCapacity);
+        DeviceBuffer<DeviceTraceResult> d_traceResults(rayCapacity);
 
-        DeviceBuffer<double3> d_finalPositions(rayCount);
-        DeviceBuffer<double3> d_finalDirections(rayCount);
+        DeviceBuffer<double3> d_finalPositions(rayCapacity);
+        DeviceBuffer<double3> d_finalDirections(rayCapacity);
 
-        DeviceBuffer<double> d_losses(rayCount);
+        DeviceBuffer<double> d_losses(rayCapacity);
 
-        DeviceBuffer<double3> d_deltaX(rayCount);
-        DeviceBuffer<double3> d_deltaV(rayCount);
+        DeviceBuffer<double3> d_deltaX(rayCapacity);
+        DeviceBuffer<double3> d_deltaV(rayCapacity);
 
         DeviceBuffer<double> d_parameterGradient(parameterCount);
 
@@ -620,15 +692,15 @@ int main()
 
         TracerConfig tracerConfig;
 
-        tracerConfig.stepSize = 1e-3;
-        tracerConfig.maxSteps = 10000;
+        tracerConfig.stepSize = 5e-2;
+        tracerConfig.maxSteps = 1000;
 
         Tracer tracer(tracerConfig);
 
         SolverConfig adjointConfig;
 
         adjointConfig.stepSize = tracerConfig.stepSize;
-        adjointConfig.maxSteps = 100000;
+        adjointConfig.maxSteps = 1000;
 
         AdjointStateSolver adjointSolver(adjointConfig);
 
@@ -723,24 +795,6 @@ int main()
 
                 stableIterations = 0;
 
-                raysPerDirection = raysPerDirection * 2;
-                const std::size_t newRayCount =
-                    static_cast<std::size_t>(raysPerDirection) * rayBundleCount;
-
-                if (newRayCount != rayCount) {
-                    rayCount = newRayCount;
-                    d_rays = DeviceBuffer<Ray>(rayCount);
-                    d_initialDirections = DeviceBuffer<double3>(rayCount);
-                    d_traceResults = DeviceBuffer<DeviceTraceResult>(rayCount);
-                    d_finalPositions = DeviceBuffer<double3>(rayCount);
-                    d_finalDirections = DeviceBuffer<double3>(rayCount);
-                    d_losses = DeviceBuffer<double>(rayCount);
-                    d_deltaX = DeviceBuffer<double3>(rayCount);
-                    d_deltaV = DeviceBuffer<double3>(rayCount);
-                    hostRays.resize(rayCount);
-                    hostInitialDirections.resize(rayCount);
-                }
-
                 std::cout
                     << "Refined voxel grid at step " << iteration
                     << " -> resolution: "
@@ -754,22 +808,32 @@ int main()
             // ------------------------------------------------
             // Generar y subir rayos en cada iteración
             // ------------------------------------------------
-
+            /*
             checkCuda(
                 cudaStreamSynchronize(stream),
                 "synchronize before uploading new iteration rays"
             );
+            */
 
             const std::vector<TrainingRay> trainingRays =
                 generateTrainingRays(
                     radius,
-                    raysPerDirection,
+                    samplesPerPixel,
                     rayStartEpsilon,
                     42ULL + static_cast<std::uint64_t>(iteration)
                 );
 
+            rayCount = trainingRays.size();
+
+            if (rayCount == 0 || rayCount > rayCapacity) {
+                throw std::runtime_error(
+                    "Invalid generated ray count"
+                );
+            }
+
             for (std::size_t i = 0; i < rayCount; ++i) {
                 hostRays[i] = trainingRays[i].ray;
+
                 hostInitialDirections[i] =
                     trainingRays[i].incomingDirection;
             }
