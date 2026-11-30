@@ -252,6 +252,18 @@ void maskOutsideGradient(
 // Ray generation
 // ============================================================
 
+constexpr double TRAINING_RAY_PI =
+    3.14159265358979323846;
+
+constexpr double TRAINING_RAY_MAX_RADIAL = 0.98;
+
+struct RayBundleBasis
+{
+    double3 incoming;
+    double3 tangent;
+    double3 bitangent;
+};
+
 struct TrainingRay {
     Ray ray;
     double3 incomingDirection;
@@ -272,6 +284,526 @@ glm::dvec3 randomUnitVector(std::mt19937_64& rng)
 
 constexpr int TRAINING_RAY_RESOLUTION = 64;
 constexpr int RAY_BUNDLE_COUNT = 6;
+
+std::array<RayBundleBasis, RAY_BUNDLE_COUNT>
+generateRayBundleBases(std::uint64_t seed)
+{
+    const glm::dvec3 principalDirections[RAY_BUNDLE_COUNT] = {
+        { 1.0,  0.0,  0.0},
+        {-1.0,  0.0,  0.0},
+        { 0.0,  1.0,  0.0},
+        { 0.0, -1.0,  0.0},
+        { 0.0,  0.0,  1.0},
+        { 0.0,  0.0, -1.0}
+    };
+
+    std::mt19937_64 rng(seed);
+
+    const glm::dvec3 randomAxis = randomUnitVector(rng);
+
+    std::uniform_real_distribution<double> angleDistribution(
+        0.0,
+        2.0 * TRAINING_RAY_PI
+    );
+
+    const double rotationAngle = angleDistribution(rng);
+
+    const glm::dquat rotation = glm::angleAxis(
+        rotationAngle,
+        randomAxis
+    );
+
+    std::array<RayBundleBasis, RAY_BUNDLE_COUNT> bases;
+
+    for (int d = 0; d < RAY_BUNDLE_COUNT; ++d)
+    {
+        const glm::dvec3 incoming =
+            glm::normalize(rotation * principalDirections[d]);
+
+        const glm::dvec3 helper =
+            std::abs(incoming.x) < 0.9
+                ? glm::dvec3(1.0, 0.0, 0.0)
+                : glm::dvec3(0.0, 1.0, 0.0);
+
+        const glm::dvec3 tangent =
+            glm::normalize(glm::cross(incoming, helper));
+
+        const glm::dvec3 bitangent =
+            glm::normalize(glm::cross(incoming, tangent));
+
+        bases[d].incoming = toDouble3(incoming);
+        bases[d].tangent = toDouble3(tangent);
+        bases[d].bitangent = toDouble3(bitangent);
+    }
+
+    return bases;
+}
+
+// ------------------------------------------------------------
+// RNG stateless para CUDA
+// ------------------------------------------------------------
+
+__device__ __forceinline__
+unsigned long long mixBits64(unsigned long long x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+
+    x = (x ^ (x >> 30)) *
+        0xbf58476d1ce4e5b9ULL;
+
+    x = (x ^ (x >> 27)) *
+        0x94d049bb133111ebULL;
+
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__
+double randomUniform01(
+    unsigned long long seed,
+    unsigned long long index,
+    unsigned long long dimension
+)
+{
+    unsigned long long key =
+        seed ^
+        (index * 0x9e3779b97f4a7c15ULL) ^
+        (dimension * 0xbf58476d1ce4e5b9ULL);
+
+    const unsigned long long bits = mixBits64(key);
+
+    // 53 bits de precisión para un double en [0,1).
+    return static_cast<double>(bits >> 11) *
+           (1.0 / 9007199254740992.0);
+}
+
+// ------------------------------------------------------------
+// Generación de candidatos
+//
+// Cada hilo genera un punto del disco y hasta seis rayos.
+//
+// Layout temporal:
+// candidateIdx * RAY_BUNDLE_COUNT + directionIdx
+//
+// Los rayos inválidos no se compactan todavía.
+// ------------------------------------------------------------
+
+
+
+__global__
+void generateTrainingRayCandidatesKernel(
+    Ray* candidateRays,
+    double3* candidateDirections,
+    unsigned char* validMask,
+    const RayBundleBasis* bases,
+    int resolution,
+    int spp,
+    double radius,
+    double startEpsilon,
+    unsigned long long seed,
+    int candidateCount
+)
+{
+    const int candidateIdx =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (candidateIdx >= candidateCount)
+        return;
+
+    // --------------------------------------------------------
+    // 1. Reconstruir la celda y el sample dentro de ella
+    // --------------------------------------------------------
+
+    const int cellIdx = candidateIdx / spp;
+
+    const int i = cellIdx / resolution;
+    const int j = cellIdx % resolution;
+
+    const double cellSize =
+        2.0 * TRAINING_RAY_MAX_RADIAL / resolution;
+
+    const double u = randomUniform01(
+        seed,
+        static_cast<unsigned long long>(candidateIdx),
+        0
+    );
+
+    const double v = randomUniform01(
+        seed,
+        static_cast<unsigned long long>(candidateIdx),
+        1
+    );
+
+    const double x =
+        -TRAINING_RAY_MAX_RADIAL +
+        (static_cast<double>(i) + u) * cellSize;
+
+    const double y =
+        -TRAINING_RAY_MAX_RADIAL +
+        (static_cast<double>(j) + v) * cellSize;
+
+    // --------------------------------------------------------
+    // 2. Comprobar si el punto pertenece al disco
+    // --------------------------------------------------------
+
+    const bool insideDisk =
+        x * x + y * y <=
+        TRAINING_RAY_MAX_RADIAL * TRAINING_RAY_MAX_RADIAL;
+
+    // --------------------------------------------------------
+    // 3. Generar los seis rayos
+    // --------------------------------------------------------
+
+    for (int d = 0; d < RAY_BUNDLE_COUNT; ++d)
+    {
+        const int rayIdx =
+            candidateIdx * RAY_BUNDLE_COUNT + d;
+
+        // Siempre escribimos la máscara.
+        validMask[rayIdx] = 0;
+
+        if (!insideDisk)
+            continue;
+
+        const RayBundleBasis basis = bases[d];
+
+        const double3 incoming = basis.incoming;
+        const double3 tangent = basis.tangent;
+        const double3 bitangent = basis.bitangent;
+
+        // ----------------------------------------------------
+        // Offset del rayo en el plano perpendicular
+        // ----------------------------------------------------
+
+        const double offsetX =
+            radius * (
+                x * tangent.x +
+                y * bitangent.x
+            );
+
+        const double offsetY =
+            radius * (
+                x * tangent.y +
+                y * bitangent.y
+            );
+
+        const double offsetZ =
+            radius * (
+                x * tangent.z +
+                y * bitangent.z
+            );
+
+        // ----------------------------------------------------
+        // Intersección con el cubo [-1,1]^3
+        // ----------------------------------------------------
+
+        double tEnter = -1.0e30;
+        double tExit = 1.0e30;
+
+        bool intersects = true;
+
+        // Eje X
+        if (fabs(incoming.x) < 1e-12)
+        {
+            if (offsetX < -1.0 || offsetX > 1.0)
+                intersects = false;
+        }
+        else
+        {
+            double t0 = (-1.0 - offsetX) / incoming.x;
+            double t1 = ( 1.0 - offsetX) / incoming.x;
+
+            if (t0 > t1)
+            {
+                const double tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+
+            tEnter = fmax(tEnter, t0);
+            tExit = fmin(tExit, t1);
+        }
+
+        // Eje Y
+        if (fabs(incoming.y) < 1e-12)
+        {
+            if (offsetY < -1.0 || offsetY > 1.0)
+                intersects = false;
+        }
+        else
+        {
+            double t0 = (-1.0 - offsetY) / incoming.y;
+            double t1 = ( 1.0 - offsetY) / incoming.y;
+
+            if (t0 > t1)
+            {
+                const double tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+
+            tEnter = fmax(tEnter, t0);
+            tExit = fmin(tExit, t1);
+        }
+
+        // Eje Z
+        if (fabs(incoming.z) < 1e-12)
+        {
+            if (offsetZ < -1.0 || offsetZ > 1.0)
+                intersects = false;
+        }
+        else
+        {
+            double t0 = (-1.0 - offsetZ) / incoming.z;
+            double t1 = ( 1.0 - offsetZ) / incoming.z;
+
+            if (t0 > t1)
+            {
+                const double tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+
+            tEnter = fmax(tEnter, t0);
+            tExit = fmin(tExit, t1);
+        }
+
+        if (!intersects ||
+            tEnter > tExit ||
+            tExit < 0.0)
+        {
+            continue;
+        }
+
+        // ----------------------------------------------------
+        // 4. Posición inicial
+        // ----------------------------------------------------
+
+        const double tStart = tEnter + startEpsilon;
+
+        Ray ray{};
+
+        ray.position = make_double3(
+            offsetX + tStart * incoming.x,
+            offsetY + tStart * incoming.y,
+            offsetZ + tStart * incoming.z
+        );
+
+        ray.direction = incoming;
+
+        candidateRays[rayIdx] = ray;
+        candidateDirections[rayIdx] = incoming;
+
+        validMask[rayIdx] = 1;
+    }
+}
+
+__global__
+void compactTrainingRaysKernel(
+    const Ray* candidateRays,
+    const double3* candidateDirections,
+    const unsigned char* validMask,
+
+    Ray* outputRays,
+    double3* outputDirections,
+
+    unsigned int* outputCount,
+
+    int candidateRayCount
+)
+{
+    const int idx =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (idx >= candidateRayCount)
+        return;
+
+    if (!validMask[idx])
+        return;
+
+    const unsigned int dst =
+        atomicAdd(outputCount, 1u);
+
+    outputRays[dst] = candidateRays[idx];
+
+    outputDirections[dst] =
+        candidateDirections[idx];
+}
+
+void generateTrainingRaysGPU(
+    double radius,
+    int spp,
+    double startEpsilon,
+    std::uint64_t seed,
+
+    Ray* d_rays,
+    double3* d_initialDirections,
+
+    Ray* d_candidateRays,
+    double3* d_candidateDirections,
+    unsigned char* d_validMask,
+
+    RayBundleBasis* d_bases,
+    unsigned int* d_rayCount,
+
+    std::size_t rayCapacity,
+    std::size_t& rayCount,
+
+    cudaStream_t stream
+)
+{
+    if (spp <= 0)
+        throw std::runtime_error("spp must be positive");
+
+    const std::size_t candidateCount =
+        static_cast<std::size_t>(
+            TRAINING_RAY_RESOLUTION
+        ) *
+        TRAINING_RAY_RESOLUTION *
+        spp;
+
+    const std::size_t candidateRayCount =
+        candidateCount * RAY_BUNDLE_COUNT;
+
+    if (candidateRayCount > rayCapacity)
+    {
+        throw std::runtime_error(
+            "Training ray capacity is too small"
+        );
+    }
+
+    if (candidateRayCount >
+        static_cast<std::size_t>(
+            std::numeric_limits<int>::max()
+        ))
+    {
+        throw std::runtime_error(
+            "Training ray count exceeds int range"
+        );
+    }
+
+    // --------------------------------------------------------
+    // 1. Bases de los seis haces
+    // --------------------------------------------------------
+
+    const auto hostBases =
+        generateRayBundleBases(seed);
+
+    checkCuda(
+        cudaMemcpyAsync(
+            d_bases,
+            hostBases.data(),
+            sizeof(RayBundleBasis) * RAY_BUNDLE_COUNT,
+            cudaMemcpyHostToDevice,
+            stream
+        ),
+        "upload ray bundle bases"
+    );
+
+    // --------------------------------------------------------
+    // 2. Reset del contador
+    // --------------------------------------------------------
+
+    checkCuda(
+        cudaMemsetAsync(
+            d_rayCount,
+            0,
+            sizeof(unsigned int),
+            stream
+        ),
+        "reset compacted ray count"
+    );
+
+    // --------------------------------------------------------
+    // 3. Generación de candidatos
+    // --------------------------------------------------------
+
+    constexpr int threads = BLOCK_SIZE;
+
+    const int candidateBlocks =
+        static_cast<int>(
+            (candidateCount + threads - 1) / threads
+        );
+
+    generateTrainingRayCandidatesKernel<<<
+        candidateBlocks,
+        threads,
+        0,
+        stream
+    >>>(
+        d_candidateRays,
+        d_candidateDirections,
+        d_validMask,
+        d_bases,
+        TRAINING_RAY_RESOLUTION,
+        spp,
+        radius,
+        startEpsilon,
+        static_cast<unsigned long long>(seed),
+        static_cast<int>(candidateCount)
+    );
+
+    checkKernel("generateTrainingRayCandidatesKernel");
+
+    // --------------------------------------------------------
+    // 4. Compactación
+    // --------------------------------------------------------
+
+    const int candidateRayBlocks =
+        static_cast<int>(
+            (candidateRayCount + threads - 1) / threads
+        );
+
+    compactTrainingRaysKernel<<<
+        candidateRayBlocks,
+        threads,
+        0,
+        stream
+    >>>(
+        d_candidateRays,
+        d_candidateDirections,
+        d_validMask,
+        d_rays,
+        d_initialDirections,
+        d_rayCount,
+        static_cast<int>(candidateRayCount)
+    );
+
+    checkKernel("compactTrainingRaysKernel");
+
+    // --------------------------------------------------------
+    // 5. Descargar únicamente el contador
+    // --------------------------------------------------------
+
+    unsigned int hostRayCount = 0;
+
+    checkCuda(
+        cudaMemcpyAsync(
+            &hostRayCount,
+            d_rayCount,
+            sizeof(unsigned int),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "download compacted ray count"
+    );
+
+    // Necesario porque el resto del pipeline recibe rayCount
+    // como argumento desde CPU.
+    checkCuda(
+        cudaStreamSynchronize(stream),
+        "synchronize ray generation and compaction"
+    );
+
+    rayCount = static_cast<std::size_t>(hostRayCount);
+
+    if (rayCount == 0 || rayCount > rayCapacity)
+    {
+        throw std::runtime_error(
+            "Invalid compacted ray count: " +
+            std::to_string(rayCount)
+        );
+    }
+}
 
 std::vector<TrainingRay> generateTrainingRays(
     double radius,
@@ -461,6 +993,8 @@ std::vector<TrainingRay> generateTrainingRays(
     return rays;
 }
 
+
+
 std::size_t calculateRayCapacity(int spp)
 {
     if (spp <= 0)
@@ -540,6 +1074,7 @@ int main()
         constexpr int maxIterations = 2000;
         constexpr int saveEvery = 100;
         constexpr int refineEvery = 400;
+        constexpr int showEvery = 50;
 
         constexpr double learningRate = 1e-3;
         constexpr double convergenceTolerance = 1e-9;
@@ -569,8 +1104,14 @@ int main()
         const double3 lensCenter =
             make_double3(0.0, 0.0, 0.0);
 
+        const std::size_t candidateCount =
+            static_cast<std::size_t>(TRAINING_RAY_RESOLUTION) *
+            TRAINING_RAY_RESOLUTION *
+            samplesPerPixel;
+
+        // Capacidad máxima: todos los candidatos generan seis rayos.
         const std::size_t rayCapacity =
-            calculateRayCapacity(samplesPerPixel);
+            candidateCount * RAY_BUNDLE_COUNT;
 
         std::size_t rayCount = 0;
 
@@ -666,11 +1207,15 @@ int main()
         // Host & device buffers
         // ----------------------------------------------------
 
-        std::vector<Ray> hostRays(rayCapacity);
-        std::vector<double3> hostInitialDirections(rayCapacity);
-
         DeviceBuffer<Ray> d_rays(rayCapacity);
         DeviceBuffer<double3> d_initialDirections(rayCapacity);
+
+        DeviceBuffer<Ray> d_candidateRays(rayCapacity);
+        DeviceBuffer<double3> d_candidateDirections(rayCapacity);
+        DeviceBuffer<unsigned char> d_validMask(rayCapacity);
+        DeviceBuffer<RayBundleBasis> d_rayBases(RAY_BUNDLE_COUNT);
+        DeviceBuffer<unsigned int> d_rayCount(1);
+
         DeviceBuffer<DeviceTraceResult> d_traceResults(rayCapacity);
 
         DeviceBuffer<double3> d_finalPositions(rayCapacity);
@@ -692,7 +1237,7 @@ int main()
 
         TracerConfig tracerConfig;
 
-        tracerConfig.stepSize = 5e-2;
+        tracerConfig.stepSize = 2e-1;
         tracerConfig.maxSteps = 1000;
 
         Tracer tracer(tracerConfig);
@@ -815,49 +1360,34 @@ int main()
             );
             */
 
-            const std::vector<TrainingRay> trainingRays =
-                generateTrainingRays(
-                    radius,
-                    samplesPerPixel,
-                    rayStartEpsilon,
-                    42ULL + static_cast<std::uint64_t>(iteration)
-                );
+            // ------------------------------------------------
+            // Generar rayos en GPU y compactarlos
+            // ------------------------------------------------
 
-            rayCount = trainingRays.size();
+            generateTrainingRaysGPU(
+                radius,
+                samplesPerPixel,
+                rayStartEpsilon,
 
-            if (rayCount == 0 || rayCount > rayCapacity) {
-                throw std::runtime_error(
-                    "Invalid generated ray count"
-                );
-            }
+                42ULL + static_cast<std::uint64_t>(iteration),
 
-            for (std::size_t i = 0; i < rayCount; ++i) {
-                hostRays[i] = trainingRays[i].ray;
+                // Buffers definitivos.
+                d_rays.get(),
+                d_initialDirections.get(),
 
-                hostInitialDirections[i] =
-                    trainingRays[i].incomingDirection;
-            }
+                // Buffers temporales.
+                d_candidateRays.get(),
+                d_candidateDirections.get(),
+                d_validMask.get(),
 
-            checkCuda(
-                cudaMemcpyAsync(
-                    d_rays.get(),
-                    hostRays.data(),
-                    rayCount * sizeof(Ray),
-                    cudaMemcpyHostToDevice,
-                    stream
-                ),
-                "upload rays"
-            );
+                // Bases y contador.
+                d_rayBases.get(),
+                d_rayCount.get(),
 
-            checkCuda(
-                cudaMemcpyAsync(
-                    d_initialDirections.get(),
-                    hostInitialDirections.data(),
-                    rayCount * sizeof(double3),
-                    cudaMemcpyHostToDevice,
-                    stream
-                ),
-                "upload initial directions"
+                rayCapacity,
+                rayCount,
+
+                stream
             );
 
             // ------------------------------------------------
@@ -937,59 +1467,63 @@ int main()
             // Read scalar diagnostics
             // ------------------------------------------------
 
-            double meanLoss = 0.0;
-            unsigned int invalidCount = 0;
 
-            checkCuda(
-                cudaMemcpyAsync(
-                    &meanLoss,
-                    d_meanLoss.get(),
-                    sizeof(double),
-                    cudaMemcpyDeviceToHost,
-                    stream
-                ),
-                "download mean loss"
-            );
+            if (iteration % showEvery == 0) {
+                double meanLoss = 0.0;
+                unsigned int invalidCount = 0;
 
-            checkCuda(
-                cudaMemcpyAsync(
-                    &invalidCount,
-                    d_invalidCount.get(),
-                    sizeof(unsigned int),
-                    cudaMemcpyDeviceToHost,
-                    stream
-                ),
-                "download invalid ray count"
-            );
-
-            checkCuda(
-                cudaStreamSynchronize(stream),
-                "synchronize loss evaluation"
-            );
-
-            if (invalidCount > 0) {
-                throw std::runtime_error(
-                    "Forward tracing failed for " +
-                    std::to_string(invalidCount) +
-                    " rays"
+                checkCuda(
+                    cudaMemcpyAsync(
+                        &meanLoss,
+                        d_meanLoss.get(),
+                        sizeof(double),
+                        cudaMemcpyDeviceToHost,
+                        stream
+                    ),
+                    "download mean loss"
                 );
-            }
 
-            if (!std::isfinite(meanLoss)) {
-                throw std::runtime_error(
-                    "Non-finite loss encountered"
+                checkCuda(
+                    cudaMemcpyAsync(
+                        &invalidCount,
+                        d_invalidCount.get(),
+                        sizeof(unsigned int),
+                        cudaMemcpyDeviceToHost,
+                        stream
+                    ),
+                    "download invalid ray count"
                 );
+
+                checkCuda(
+                    cudaStreamSynchronize(stream),
+                    "synchronize loss evaluation"
+                );
+
+                if (invalidCount > 0) {
+                    throw std::runtime_error(
+                        "Forward tracing failed for " +
+                        std::to_string(invalidCount) +
+                        " rays"
+                    );
+                }
+
+                if (!std::isfinite(meanLoss)) {
+                    throw std::runtime_error(
+                        "Non-finite loss encountered"
+                    );
+                }
+
+                lossHistory.push_back(meanLoss);
+
+                std::cout
+                    << "Iteration "
+                    << std::setw(5) << iteration
+                    << " | loss = "
+                    << std::setprecision(12)
+                    << meanLoss
+                    << "\n";
+            
             }
-
-            lossHistory.push_back(meanLoss);
-
-            std::cout
-                << "Iteration "
-                << std::setw(5) << iteration
-                << " | loss = "
-                << std::setprecision(12)
-                << meanLoss
-                << "\n";
 
             // ------------------------------------------------
             // Visualization
@@ -1014,32 +1548,6 @@ int main()
                     fieldResolution,
                     stream
                 );
-            }
-
-            // ------------------------------------------------
-            // Convergence
-            // ------------------------------------------------
-
-            if (std::abs(previousLoss - meanLoss) <
-                convergenceTolerance) {
-
-                ++stableIterations;
-
-            } else {
-
-                stableIterations = 0;
-            }
-
-            previousLoss = meanLoss;
-
-            if (stableIterations >= convergencePatience) {
-
-                std::cout
-                    << "Converged after "
-                    << iteration
-                    << " iterations.\n";
-
-                break;
             }
 
             // ------------------------------------------------
@@ -1085,20 +1593,6 @@ int main()
             // ------------------------------------------------
             // Adam update
             // ------------------------------------------------
-
-            if (iteration >= refineEvery - 2 && iteration <= refineEvery + 5) {
-                const auto params = medium.downloadParameters();
-                double minEta = params[0], maxEta = params[0];
-                for (double v : params) {
-                    minEta = std::min(minEta, v);
-                    maxEta = std::max(maxEta, v);
-                }
-                std::cout
-                    << "  [debug] iter=" << iteration
-                    << " res=" << medium.resolution().x
-                    << " dLoss=" << std::abs(previousLoss - meanLoss)
-                    << " eta=[" << minEta << ", " << maxEta << "]\n";
-            }
 
             optimizer.step(
                 medium.deviceParameters(),
